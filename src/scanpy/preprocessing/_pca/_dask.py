@@ -183,9 +183,16 @@ def _cov_sparse_dask(
         dtype = np.dtype(dtype)
 
     def gram_block(x_part: CSBase | NDArray):
-        gram_matrix = x_part.T @ x_part
-        if isinstance(gram_matrix, CSBase):
-            gram_matrix = gram_matrix.toarray()
+        if isinstance(x_part, CSBase) and x_part.has_sorted_indices:
+            from ._kernels import csr_gram_dense
+
+            gram_matrix = csr_gram_dense(
+                x_part.data, x_part.indices, x_part.indptr, x_part.shape[1], dtype
+            )
+        else:
+            gram_matrix = x_part.T @ x_part
+            if isinstance(gram_matrix, CSBase):
+                gram_matrix = gram_matrix.toarray()
         return gram_matrix[None, ...]  # need new axis for summing
 
     gram_matrix_dask: DaskArray = da.map_blocks(
