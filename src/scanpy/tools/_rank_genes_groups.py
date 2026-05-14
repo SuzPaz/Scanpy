@@ -23,7 +23,7 @@ from .._utils import (
     get_literal_vals,
     raise_not_implemented_error_if_backed_type,
 )
-from ..get import _check_mask, _get_obs_rep
+from ..get import _check_mask, _get_obs_rep, aggregate
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
@@ -150,6 +150,15 @@ def _ranks(
         yield ranks, left, right
 
 
+def _apply_expm1_preserving_sparsity(X, expm1_func):
+    """Apply ``expm1`` to X. Uses ``expm1(0) == 0`` to keep sparse X sparse."""
+    if isinstance(X, CSBase):
+        Xp = X.copy()
+        Xp.data = expm1_func(Xp.data)
+        return Xp
+    return expm1_func(X)
+
+
 class _RankGenes:
     def __init__(
         self,
@@ -216,7 +225,6 @@ class _RankGenes:
 
         self.means = None
         self.vars = None
-
         self.means_rest = None
         self.vars_rest = None
 
@@ -231,63 +239,102 @@ class _RankGenes:
         self.grouping = adata.obs.loc[self.grouping_mask, groupby]
 
     def _basic_stats(self, *, exponentiate_values: bool = False) -> None:
-        """Set self.{means,vars,pts}{,_rest} depending on X."""
-        n_genes = self.X.shape[1]
+        """Populate per-group stats, and (in vs_rest mode) the rest-group
+        stats via sum-decomposition from totals.
+        """
+        X = (
+            _apply_expm1_preserving_sparsity(self.X, self.expm1_func)
+            if exponentiate_values
+            else self.X
+        )
+        self._aggregate_group_stats(X)
+        if self.ireference is None:
+            self._derive_rest_stats(X)
+
+    def _aggregate_group_stats(self, X) -> None:
+        """Populate ``self.{means, vars, pts}`` via one batched
+        :func:`scanpy.get.aggregate` call.
+        """
+        n_total = X.shape[0]
+        n_genes = X.shape[1]
         n_groups = self.groups_masks_obs.shape[0]
 
         self.means = np.zeros((n_groups, n_genes))
         self.vars = np.zeros((n_groups, n_genes))
         self.pts = np.zeros((n_groups, n_genes)) if self.comp_pts else None
 
-        if self.ireference is None:
-            self.means_rest = np.zeros((n_groups, n_genes))
-            self.vars_rest = np.zeros((n_groups, n_genes))
-            self.pts_rest = np.zeros((n_groups, n_genes)) if self.comp_pts else None
+        cell_group = np.full(n_total, -1, dtype=np.int64)
+        for g, mask in enumerate(self.groups_masks_obs):
+            cell_group[mask] = g
+        in_any = cell_group >= 0
+        if in_any.all():
+            X_used = X
+            cell_group_used = cell_group
         else:
-            mask_rest = self.groups_masks_obs[self.ireference]
-            x_rest = self.X[mask_rest]
-            if exponentiate_values:
-                x_rest = self.expm1_func(x_rest)
-            self.means[self.ireference], self.vars[self.ireference] = mean_var(
-                x_rest, axis=0, correction=1
+            X_used = X[in_any]
+            cell_group_used = cell_group[in_any]
+
+        funcs = ["mean", "var"]
+        if self.comp_pts:
+            funcs.append("count_nonzero")
+        cats = pd.Categorical(cell_group_used, categories=range(n_groups))
+        agg_adata = AnnData(
+            X=X_used,
+            obs=pd.DataFrame(
+                {"_g": cats},
+                index=pd.RangeIndex(len(cats)).astype(str),
+            ),
+        )
+        out = aggregate(agg_adata, by="_g", func=funcs, dof=1)
+
+        # aggregate omits empty categories; index back into the full arrays.
+        out_idx = out.obs_names.astype(int).to_numpy()
+        self.means[out_idx] = np.asarray(out.layers["mean"])
+        self.vars[out_idx] = np.asarray(out.layers["var"])
+        if self.comp_pts:
+            nnz_per_group = np.asarray(out.layers["count_nonzero"])
+            n_per_group = np.array([
+                int(self.groups_masks_obs[g].sum()) for g in out_idx
+            ])
+            self.pts[out_idx] = nnz_per_group / n_per_group[:, None]
+
+    def _derive_rest_stats(self, X) -> None:
+        """Populate ``self.means_rest`` / ``self.vars_rest`` (and
+        ``self.pts_rest``) via sum-decomposition from group/global totals
+        — no ``X[~mask]`` slice.
+        """
+        n_total = X.shape[0]
+        n_genes = X.shape[1]
+        n_groups = self.groups_masks_obs.shape[0]
+
+        self.means_rest = np.zeros((n_groups, n_genes))
+        self.vars_rest = np.zeros((n_groups, n_genes))
+        self.pts_rest = np.zeros((n_groups, n_genes)) if self.comp_pts else None
+
+        mean_global, var_global = mean_var(X, axis=0, correction=1)
+        sum_global = mean_global * n_total
+        sumsq_global = var_global * (n_total - 1) + n_total * mean_global**2
+        if self.comp_pts:
+            if isinstance(X, CSBase):
+                nnz_global = X.getnnz(axis=0)
+            else:
+                nnz_global = np.count_nonzero(X, axis=0)
+        for g in range(n_groups):
+            n_g = int(self.groups_masks_obs[g].sum())
+            n_rest = n_total - n_g
+            self.means_rest[g] = (sum_global - self.means[g] * n_g) / n_rest
+            sumsq_g = self.vars[g] * (n_g - 1) + n_g * self.means[g] ** 2
+            sumsq_rest = sumsq_global - sumsq_g
+            # Clamp to 0 for the "constant per-group" case where exact-zero
+            # variance becomes tiny negative through cancellation. Mirrors
+            # the band-aid in `Aggregate.mean_var`.
+            self.vars_rest[g] = np.maximum(
+                (sumsq_rest - n_rest * self.means_rest[g] ** 2) / max(n_rest - 1, 1),
+                0.0,
             )
-            # deleting the next line causes a memory leak for some reason
-            del x_rest
-
-        if isinstance(self.X, CSBase):
-            get_nonzeros = lambda x: x.getnnz(axis=0)
-        else:
-            get_nonzeros = lambda x: np.count_nonzero(x, axis=0)
-
-        for group_index, mask_obs in enumerate(self.groups_masks_obs):
-            x_mask = self.X[mask_obs]
-            if exponentiate_values:
-                x_mask = self.expm1_func(x_mask)
-
             if self.comp_pts:
-                self.pts[group_index] = get_nonzeros(x_mask) / x_mask.shape[0]
-
-            if self.ireference is not None and group_index == self.ireference:
-                continue
-
-            self.means[group_index], self.vars[group_index] = mean_var(
-                x_mask, axis=0, correction=1
-            )
-
-            if self.ireference is None:
-                mask_rest = ~mask_obs
-                x_rest = self.X[mask_rest]
-                if exponentiate_values:
-                    x_rest = self.expm1_func(x_rest)
-                (
-                    self.means_rest[group_index],
-                    self.vars_rest[group_index],
-                ) = mean_var(x_rest, axis=0, correction=1)
-                # this can be costly for sparse data
-                if self.comp_pts:
-                    self.pts_rest[group_index] = get_nonzeros(x_rest) / x_rest.shape[0]
-                # deleting the next line causes a memory leak for some reason
-                del x_rest
+                nnz_g_arr = self.pts[g] * n_g
+                self.pts_rest[g] = (nnz_global - nnz_g_arr) / n_rest
 
     def t_test(
         self, method: Literal["t-test", "t-test_overestim_var"]
@@ -452,7 +499,36 @@ class _RankGenes:
             if len(self.groups_order) <= 2:
                 break
 
-    def compute_statistics(  # noqa: PLR0912
+    def _run_illico(self, *, tie_correct: bool):
+        """Invoke `illico.asymptotic_wilcoxon` on `self.X` / `self.group_col`."""
+        from illico import asymptotic_wilcoxon
+
+        return asymptotic_wilcoxon(
+            AnnData(
+                X=self.X,
+                var=pd.DataFrame(index=self.var_names),
+                obs=pd.DataFrame(
+                    index=pd.RangeIndex(self.X.shape[0]).astype("str"),
+                    # This self.group_col means illico will run tests against
+                    # *all* data instead of what's in self.groups_order as
+                    # controlled by the `groups` arg.
+                    # TODO: Only run the subset once illico supports a `groups` argument
+                    data={"group": self.group_col},
+                ),
+            ),
+            reference=self.groups_order[self.ireference]
+            if self.ireference is not None
+            else None,
+            group_keys="group",
+            return_as_scanpy=False,
+            is_log1p=True,
+            tie_correct=tie_correct,
+            use_continuity=False,
+            alternative="two-sided",
+            use_rust=False,
+        )
+
+    def compute_statistics(
         self,
         method: DETest,
         *,
@@ -464,38 +540,11 @@ class _RankGenes:
         **kwds,
     ) -> None:
         if method in {"t-test", "t-test_overestim_var"}:
-            self._basic_stats(exponentiate_values=False)
+            self._basic_stats(exponentiate_values=not mean_in_log_space)
             generate_test_results = self.t_test(method)
-            if not mean_in_log_space:
-                # If we are not exponentiating after the mean aggregation, we need to recalculate the stats.
-                self._basic_stats(exponentiate_values=True)
         elif "wilcoxon" in method:
             if "illico" in method:
-                from illico import asymptotic_wilcoxon
-
-                illico_df = asymptotic_wilcoxon(
-                    AnnData(
-                        X=self.X,
-                        var=pd.DataFrame(index=self.var_names),
-                        obs=pd.DataFrame(
-                            index=pd.RangeIndex(self.X.shape[0]).astype("str"),
-                            # This self.group_col means illico will run tests against *all* data
-                            # instead of what's in self.groups_order as controlled by the `groups` arg.
-                            # TODO: Only run the subset once illico supports a `groups` argument
-                            data={"group": self.group_col},
-                        ),
-                    ),
-                    reference=self.groups_order[self.ireference]
-                    if self.ireference is not None
-                    else None,
-                    group_keys="group",
-                    return_as_scanpy=False,
-                    is_log1p=True,
-                    tie_correct=tie_correct,
-                    use_continuity=False,
-                    alternative="two-sided",
-                    use_rust=False,
-                )
+                illico_df = self._run_illico(tie_correct=tie_correct)
                 generate_test_results = _illico_results_to_iter(
                     illico_df,
                     self.groups_order,
@@ -503,65 +552,84 @@ class _RankGenes:
                 )
             else:
                 generate_test_results = self.wilcoxon(tie_correct=tie_correct)
-            # If we're not exponentiating after the mean aggregation, then do it now.
             self._basic_stats(exponentiate_values=not mean_in_log_space)
         elif method == "logreg":
             generate_test_results = self.logreg(**kwds)
 
-        self.stats = None
+        self.stats = _build_stats_dataframe(
+            self,
+            generate_test_results,
+            corr_method=corr_method,
+            n_genes_user=n_genes_user,
+            rankby_abs=rankby_abs,
+            mean_in_log_space=mean_in_log_space,
+        )
 
-        n_genes = self.X.shape[1]
-        for group_index, scores, pvals in generate_test_results:
-            group_name = str(self.groups_order[group_index])
 
-            if n_genes_user is not None:
-                scores_sort = np.abs(scores) if rankby_abs else scores
-                global_indices = _select_top_n(scores_sort, n_genes_user)
-                first_col = "names"
-            else:
-                global_indices = slice(None)
-                first_col = "scores"
+def _build_stats_dataframe(
+    rg,
+    results,
+    *,
+    corr_method: _CorrMethod,
+    n_genes_user: int | None,
+    rankby_abs: bool,
+    mean_in_log_space: bool,
+):
+    """Drain the per-group ``(group_index, scores, pvals)`` iterator into a
+    wide-form ``(group, statistic)`` MultiIndex DataFrame: top-N selection,
+    multiple-testing correction, and (when ``rg.means`` is set) log2
+    fold-change. Read-only on ``rg``.
+    """
+    from statsmodels.stats.multitest import multipletests
 
-            if self.stats is None:
-                idx = pd.MultiIndex.from_tuples([(group_name, first_col)])
-                self.stats = pd.DataFrame(columns=idx)
+    n_genes_total = rg.X.shape[1]
+    df: pd.DataFrame | None = None
 
-            if n_genes_user is not None:
-                self.stats[group_name, "names"] = self.var_names[global_indices]
+    for group_index, scores, pvals in results:
+        group_name = str(rg.groups_order[group_index])
 
-            self.stats[group_name, "scores"] = scores[global_indices]
+        if n_genes_user is not None:
+            scores_sort = np.abs(scores) if rankby_abs else scores
+            global_indices = _select_top_n(scores_sort, n_genes_user)
+            first_col = "names"
+        else:
+            global_indices = slice(None)
+            first_col = "scores"
 
-            if pvals is not None:
-                self.stats[group_name, "pvals"] = pvals[global_indices]
-                if corr_method == "benjamini-hochberg":
-                    from statsmodels.stats.multitest import multipletests
+        if df is None:
+            idx = pd.MultiIndex.from_tuples([(group_name, first_col)])
+            df = pd.DataFrame(columns=idx)
 
-                    pvals[np.isnan(pvals)] = 1
-                    _, pvals_adj, _, _ = multipletests(
-                        pvals, alpha=0.05, method="fdr_bh"
-                    )
-                elif corr_method == "bonferroni":
-                    pvals_adj = np.minimum(pvals * n_genes, 1.0)
-                self.stats[group_name, "pvals_adj"] = pvals_adj[global_indices]
+        if n_genes_user is not None:
+            df[group_name, "names"] = rg.var_names[global_indices]
+        df[group_name, "scores"] = scores[global_indices]
 
-            if self.means is not None:
-                mean_group = self.means[group_index]
-                if self.ireference is None:
-                    mean_rest = self.means_rest[group_index]
-                else:
-                    mean_rest = self.means[self.ireference]
-                foldchanges = (
-                    (self.expm1_func(mean_group) + 1e-9)
-                    / (self.expm1_func(mean_rest) + 1e-9)
-                    if mean_in_log_space
-                    else (mean_group + 1e-9) / (mean_rest + 1e-9)
-                )  # add small value to avoid zeros
-                self.stats[group_name, "logfoldchanges"] = np.log2(
-                    foldchanges[global_indices]
-                )
+        if pvals is not None:
+            df[group_name, "pvals"] = pvals[global_indices]
+            if corr_method == "benjamini-hochberg":
+                pvals[np.isnan(pvals)] = 1
+                _, pvals_adj, _, _ = multipletests(pvals, alpha=0.05, method="fdr_bh")
+            elif corr_method == "bonferroni":
+                pvals_adj = np.minimum(pvals * n_genes_total, 1.0)
+            df[group_name, "pvals_adj"] = pvals_adj[global_indices]
 
-        if n_genes_user is None:
-            self.stats.index = self.var_names
+        if rg.means is not None:
+            mean_group = rg.means[group_index]
+            mean_rest = (
+                rg.means_rest[group_index]
+                if rg.ireference is None
+                else rg.means[rg.ireference]
+            )
+            foldchanges = (
+                (rg.expm1_func(mean_group) + 1e-9) / (rg.expm1_func(mean_rest) + 1e-9)
+                if mean_in_log_space
+                else (mean_group + 1e-9) / (mean_rest + 1e-9)
+            )  # add small value to avoid zeros
+            df[group_name, "logfoldchanges"] = np.log2(foldchanges[global_indices])
+
+    if df is not None and n_genes_user is None:
+        df.index = rg.var_names
+    return df
 
 
 def rank_genes_groups(  # noqa: PLR0912, PLR0913, PLR0915
